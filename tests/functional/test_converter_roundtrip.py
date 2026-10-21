@@ -352,7 +352,9 @@ def create_megatron_lora_checkpoint(
         save_megatron_model,
         temporary_distributed_context,
     )
+    from megatron.core.process_groups_config import ProcessGroupCollection
     from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
+    from megatron.training.models.base import ModelConfig
 
     lora_dim = 8
     lora_alpha = 16
@@ -381,7 +383,8 @@ def create_megatron_lora_checkpoint(
         model_cfg.context_parallel_size = 1
         model_cfg.expert_model_parallel_size = 1
         model_cfg.expert_tensor_parallel_size = 1
-        model_cfg.moe_extended_tp = False
+        if hasattr(model_cfg, "moe_extended_tp"):
+            model_cfg.moe_extended_tp = False
         model_cfg.sequence_parallel = False
         model_cfg.perform_initialization = False
         model_cfg.virtual_pipeline_model_parallel_size = None
@@ -393,10 +396,25 @@ def create_megatron_lora_checkpoint(
         if hasattr(model_cfg, "finalize"):
             model_cfg.finalize()
         with megatron_cpu_init_context(model_cfg):
-            megatron_model = model_cfg.provide_distributed_model(
-                wrap_with_ddp=False,
-                use_cpu_initialization=True,
-            )
+            if isinstance(model_cfg, ModelConfig):
+                # Builder-format checkpoints (run_config.yaml with `_builder_`) load as
+                # a ModelConfig; build it with its ModelBuilder, as Bridge's
+                # load_megatron_model() does.
+                megatron_model = model_cfg.get_builder_cls()(
+                    model_cfg
+                ).build_distributed_models(
+                    ProcessGroupCollection.use_mpu_process_groups(),
+                    wrap_with_ddp=False,
+                    data_parallel_random_init=False,
+                )
+                # Lets save_megatron_model() save this outer config, as AutoBridge.get_model() does.
+                for m in megatron_model:
+                    m.model_config = model_cfg
+            else:
+                megatron_model = model_cfg.provide_distributed_model(
+                    wrap_with_ddp=False,
+                    use_cpu_initialization=True,
+                )
         gc.collect()
 
         for m in megatron_model:

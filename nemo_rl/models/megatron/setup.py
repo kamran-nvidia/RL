@@ -76,6 +76,7 @@ from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_model_config
+from megatron.training.models.base import ModelConfig as BuilderModelConfig
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
@@ -309,6 +310,7 @@ from nemo_rl.models.megatron.community_import import (
     import_model_from_hf_name,
     iter_vlm_config_overrides,
     megatron_conversion_is_complete,
+    uses_builder_for_conversion,
 )
 from nemo_rl.models.megatron.config import (
     ColocatedReshardPlan,
@@ -982,6 +984,87 @@ def validate_megatron_config(megatron_cfg: Any, config: Mapping[str, Any]) -> No
         megatron_cfg.model.moe_hybridep_pad_uneven_dispatch_inputs = False
 
 
+def _is_builder_config(model_cfg: Any) -> bool:
+    """Whether a Megatron Bridge model config is builder-backed rather than a provider."""
+    return isinstance(model_cfg, BuilderModelConfig)
+
+
+def _builder_config_or_none(bridge: AutoBridge) -> Optional[BuilderModelConfig]:
+    """Return the bridge's builder-backed config, or None while its family converts through providers."""
+    if not uses_builder_for_conversion(bridge):
+        return None
+    return bridge.get_model_config()
+
+
+def _keep_model_if_none(hook: Callable) -> Callable:
+    """Wrap a pre-wrap hook so that a None return keeps the model, as get_model() does.
+
+    MCore's builder chains its pre-wrap hooks as ``model = hook(model)``. NeMo RL hooks that
+    edit the model in place (``freeze_moe_router``) return None, which would reach the next hook.
+    """
+
+    def _hook(model: list[MegatronModule]) -> list[MegatronModule]:
+        result = hook(model)
+        return model if result is None else result
+
+    return _hook
+
+
+def build_megatron_model(
+    model_cfg: Any,
+    ddp_config: Any,
+    *,
+    pg_collection: ProcessGroupCollection,
+    pre_wrap_hook: Optional[list[Callable]] = None,
+    mixed_precision_wrapper: Optional[Callable] = Float16Module,
+    wrap_with_ddp: bool = True,
+    use_torch_fsdp2: bool = False,
+    overlap_param_gather_with_optimizer_step: bool = False,
+    data_parallel_random_init: bool = False,
+) -> list[MegatronModule]:
+    """Build Megatron model chunks from a builder-backed config or a provider.
+
+    Mirrors Megatron Bridge's training setup (``_build_distributed_model``): a
+    ``ModelConfig`` is built by its ``ModelBuilder`` and a provider by ``get_model()``.
+    ``pre_wrap_hook`` runs once on either path, after the model is created and before
+    the mixed-precision and DDP wrappers.
+    """
+    if not _is_builder_config(model_cfg):
+        return get_model(
+            model_cfg,
+            ddp_config,
+            use_torch_fsdp2=use_torch_fsdp2,
+            overlap_param_gather_with_optimizer_step=overlap_param_gather_with_optimizer_step,
+            data_parallel_random_init=data_parallel_random_init,
+            pre_wrap_hook=pre_wrap_hook,
+            mixed_precision_wrapper=mixed_precision_wrapper,
+            pg_collection=pg_collection,
+            wrap_with_ddp=wrap_with_ddp,
+        )
+    # Build from a shallow copy so this call's hooks do not stay on the shared config:
+    # the reference model is built from the same config with its own hooks.
+    build_cfg = copy.copy(model_cfg)
+    build_cfg.pre_wrap_hooks = [
+        *model_cfg.pre_wrap_hooks,
+        *(_keep_model_if_none(hook) for hook in pre_wrap_hook or []),
+    ]
+    builder = build_cfg.get_builder_cls()(build_cfg)
+    model = builder.build_distributed_models(
+        pg_collection=pg_collection,
+        ddp_config=ddp_config,
+        overlap_param_gather_with_optimizer_step=overlap_param_gather_with_optimizer_step,
+        use_torch_fsdp2=use_torch_fsdp2,
+        wrap_with_ddp=wrap_with_ddp,
+        data_parallel_random_init=data_parallel_random_init,
+        mixed_precision_wrapper=mixed_precision_wrapper,
+    )
+    # Like AutoBridge.get_model(): keep the outer config reachable from the model, so a
+    # Megatron save records the builder config rather than the bare transformer config.
+    for model_chunk in model:
+        model_chunk.model_config = model_cfg
+    return model
+
+
 def setup_model_config(
     config: PolicyConfig,
     rank,
@@ -1021,7 +1104,10 @@ def setup_model_config(
             hf_model_name, trust_remote_code=True, **hf_config_overrides
         )
         bridge_obj = AutoBridge.from_hf_config(hf_cfg)
-        model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
+        # Families that Bridge converts through ModelConfig build through their ModelBuilder.
+        model_cfg = _builder_config_or_none(bridge_obj)
+        if model_cfg is None:
+            model_cfg = bridge_obj.to_megatron_provider(load_weights=False)
     else:
         # Locate the run_config.yaml.
         # - megatron_bridge: pretrained_path IS the iter dir, so run_config.yaml
@@ -2352,7 +2438,7 @@ def build_inference_model(
 
     # Only one model's weights stay resident at a time; swap weights in and out at the same address.
     with inference_model_alloc_region():
-        inference_model = get_model(
+        inference_model = build_megatron_model(
             inference_provider,
             megatron_cfg.ddp,
             use_torch_fsdp2=False,  # the inference model is never trained
@@ -2596,7 +2682,11 @@ def setup_model_and_optimizer(
 
     if megatron_cfg.peft is not None:
         pre_peft_hook = _create_peft_pre_wrap_hook(megatron_cfg, state)
-        megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
+        # Only providers keep registered hooks. A builder config gets its hooks from
+        # the pre_wrap_hook list given to build_megatron_model(), the same list that
+        # get_model() applies for providers.
+        if not _is_builder_config(megatron_cfg.model):
+            megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
 
         def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
             model = pre_peft_hook(model)
@@ -2631,7 +2721,7 @@ def setup_model_and_optimizer(
         patch_gpt_model_forward_for_linear_ce_fusion(
             chunk_size=policy_cfg["megatron_cfg"]["fused_linear_logprobs_chunk_size"]
         )
-    model = get_model(
+    model = build_megatron_model(
         megatron_cfg.model,
         megatron_cfg.ddp,
         use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
@@ -2890,7 +2980,8 @@ def setup_reference_model_state(
 
     if ref_megatron_cfg.peft is not None:
         pre_peft_hook = _create_peft_pre_wrap_hook(ref_megatron_cfg, ref_state)
-        ref_megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
+        if not _is_builder_config(ref_megatron_cfg.model):
+            ref_megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
 
         def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
             model = pre_peft_hook(model)
@@ -2914,7 +3005,7 @@ def setup_reference_model_state(
             )
 
     try:
-        reference_model = get_model(
+        reference_model = build_megatron_model(
             megatron_cfg.model,
             megatron_cfg.ddp,
             use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,

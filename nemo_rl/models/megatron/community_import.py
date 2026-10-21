@@ -139,6 +139,17 @@ def publish_megatron_conversion(
         ).start()
 
 
+def uses_builder_for_conversion(bridge: Any) -> bool:
+    """Whether Megatron Bridge converts this model family through ModelConfig/ModelBuilder.
+
+    Mirrors ``AutoBridge.import_ckpt()``. A family that only exposes ``get_model_config()``
+    without the conversion opt-in (Llama today) keeps converting through providers. The
+    ``is True`` check also keeps test doubles such as ``MagicMock`` bridges on providers.
+    """
+    model_bridge = getattr(bridge, "_model_bridge", None)
+    return getattr(model_bridge, "USE_MODEL_CONFIG_FOR_CONVERSION", False) is True
+
+
 def import_model_from_hf_name(
     hf_model_name: str,
     output_path: str,
@@ -173,7 +184,24 @@ def import_model_from_hf_name(
         hf_model_name, trust_remote_code=True, **config_overrides
     )
 
-    model_provider = bridge.to_megatron_provider(load_weights=True)
+    # Families that Bridge converts through ModelConfig use their ModelBuilder and save a
+    # builder-format checkpoint, as AutoBridge.import_ckpt() does. The others, and
+    # imports that need provider-only hooks or layer specs, keep using providers.
+    use_builder = (
+        uses_builder_for_conversion(bridge)
+        and model_post_wrap_hook is None
+        and transformer_layer_spec is None
+        and mamba_stack_spec is None
+        and not (
+            megatron_config is not None
+            and any(True for _ in iter_vlm_config_overrides(megatron_config))
+        )
+    )
+    model_provider = (
+        bridge.get_model_config()
+        if use_builder
+        else bridge.to_megatron_provider(load_weights=True)
+    )
 
     if megatron_config is not None:
         for key, value in iter_vlm_config_overrides(megatron_config):
@@ -244,16 +272,24 @@ def import_model_from_hf_name(
     from megatron.core import parallel_state
 
     if not parallel_state.model_parallel_is_initialized():
-        model_provider.initialize_model_parallel(seed=0)
+        # A builder config has no initialize_model_parallel(); AutoBridge.get_model()
+        # initializes model parallelism from it (seed 0) below.
+        if not use_builder:
+            model_provider.initialize_model_parallel(seed=0)
     else:
         from megatron.core.tensor_parallel import model_parallel_cuda_manual_seed
 
         model_parallel_cuda_manual_seed(0)
 
-    megatron_model = model_provider.provide_distributed_model(
-        wrap_with_ddp=False,
-        post_wrap_hook=model_post_wrap_hook,
-    )
+    if use_builder:
+        megatron_model = bridge.get_model(
+            model_provider, load_weights=True, wrap_with_ddp=False
+        )
+    else:
+        megatron_model = model_provider.provide_distributed_model(
+            wrap_with_ddp=False,
+            post_wrap_hook=model_post_wrap_hook,
+        )
 
     # The above parallelism settings are used to load the model in a distributed manner.
     # However, we do not want to save the parallelism settings to the checkpoint config

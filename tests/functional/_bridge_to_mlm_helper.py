@@ -62,6 +62,10 @@ def bridge_to_mlm(bridge_iter_dir: str, mlm_iter_dir: str) -> None:
     with open(os.path.join(bridge_iter_dir, "run_config.yaml")) as f:
         run_config: dict[str, Any] = yaml.safe_load(f) or {}
     model_cfg: dict[str, Any] = run_config.get("model", {}) or {}
+    # Builder-format configs (with ``_builder_``) keep the parallel sizes in
+    # their nested ``transformer`` mapping.
+    if isinstance(model_cfg.get("transformer"), dict):
+        model_cfg = model_cfg["transformer"]
     ckpt_cfg: dict[str, Any] = run_config.get("checkpoint", {}) or {}
 
     common = dist_checkpointing.load_common_state_dict(str(bridge_iter_dir))
